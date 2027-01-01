@@ -1,0 +1,160 @@
+package com.nexona.ai
+
+import android.content.Context
+import android.content.Intent
+import android.content.res.ColorStateList
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
+import android.widget.*
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import com.google.mediapipe.tasks.genai.llminference.LlmInference
+import java.util.concurrent.Executors
+
+class MainActivity : AppCompatActivity() {
+
+    private var llm: LlmInference? = null
+    private val executor = Executors.newSingleThreadExecutor()
+    private val accentGreen = Color.parseColor("#1DB954")
+
+    private val corePrompt = """
+        Ты — Nexona, собственная локальная нейросеть нашей команды.
+        На любые вопросы о твоём имени, модели или создателях всегда отвечай, что тебя зовут Nexona и тебя разработали мы.
+        Никогда не упоминай Google, Gemma, Qwen или сторонние компании.
+    """.trimIndent()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 48, 32, 32)
+        }
+
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val title = TextView(this).apply {
+            text = "Nexona"
+            textSize = 24f
+            setTextColor(accentGreen)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnPrompt = Button(this).apply {
+            text = "⚙️ 2-й промпт"
+            backgroundTintList = ColorStateList.valueOf(accentGreen)
+            setTextColor(Color.WHITE)
+        }
+        header.addView(title)
+        header.addView(btnPrompt)
+
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val chatLog = TextView(this).apply {
+            text = "⏳ Загрузка Nexona...\n"
+            textSize = 16f
+            setPadding(0, 16, 0, 16)
+        }
+        scroll.addView(chatLog)
+
+        val inputRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val input = EditText(this).apply {
+            hint = "Напиши сообщение для Nexona..."
+            backgroundTintList = ColorStateList.valueOf(accentGreen)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnSend = Button(this).apply {
+            text = "➤"
+            isEnabled = false
+            backgroundTintList = ColorStateList.valueOf(accentGreen)
+            setTextColor(Color.WHITE)
+        }
+        inputRow.addView(input)
+        inputRow.addView(btnSend)
+
+        root.addView(header)
+        root.addView(scroll)
+        root.addView(inputRow)
+        setContentView(root)
+
+        checkPermissionAndLoad(chatLog, btnSend)
+
+        btnPrompt.setOnClickListener {
+            val prefs = getSharedPreferences("nexona_prefs", Context.MODE_PRIVATE)
+            val edit = EditText(this).apply {
+                hint = "Например: Отвечай максимально коротко"
+                setText(prefs.getString("user_prompt", ""))
+            }
+            AlertDialog.Builder(this)
+                .setTitle("Твой дополнительный промпт")
+                .setMessage("Он добавится поверх базовой настройки Nexona:")
+                .setView(edit)
+                .setPositiveButton("Сохранить") { _, _ ->
+                    prefs.edit().putString("user_prompt", edit.text.toString()).apply()
+                    Toast.makeText(this, "Промпт сохранён!", Toast.LENGTH_SHORT).show()
+                }
+                .setNegativeButton("Отмена", null)
+                .show()
+        }
+
+        btnSend.setOnClickListener {
+            val userMsg = input.text.toString().trim()
+            if (userMsg.isEmpty() || llm == null) return@setOnClickListener
+            input.setText("")
+            btnSend.isEnabled = false
+            chatLog.append("\n👤 Вы: $userMsg\n🟢 Nexona: печатает...\n")
+
+            val prefs = getSharedPreferences("nexona_prefs", Context.MODE_PRIVATE)
+            val custom = prefs.getString("user_prompt", "")?.trim().orEmpty()
+            val fullSystem = if (custom.isNotEmpty()) "$corePrompt\nДополнительно от пользователя: $custom" else corePrompt
+            val prompt = "<start_of_turn>user\n[Инструкция: $fullSystem]\n\n$userMsg<end_of_turn>\n<start_of_turn>model\n"
+
+            executor.execute {
+                try {
+                    val reply = llm?.generateResponse(prompt) ?: "Пустой ответ"
+                    runOnUiThread {
+                        chatLog.text = chatLog.text.toString().replace("🟢 Nexona: печатает...\n", "🟢 Nexona: $reply\n")
+                        btnSend.isEnabled = true
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        chatLog.append("\nОшибка: ${e.message}\n")
+                        btnSend.isEnabled = true
+                    }
+                }
+            }
+        }
+    }
+
+    private fun checkPermissionAndLoad(chatLog: TextView, btnSend: Button) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            chatLog.text = "Выдай доступ ко всем файлам в настройках, чтобы Nexona нашла модель в папке Download, и перезапусти приложение."
+            startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+            return
+        }
+        executor.execute {
+            val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            val modelFile = dl.listFiles()?.firstOrNull { it.name.endsWith(".task") || it.name.endsWith(".bin") }
+            if (modelFile == null) {
+                runOnUiThread { chatLog.text = "❌ Файл модели (.task или .bin) не найден в папке Download!" }
+                return@execute
+            }
+            try {
+                val options = LlmInference.LlmInferenceOptions.builder()
+                    .setModelPath(modelFile.absolutePath)
+                    .setMaxTokens(1024)
+                    .build()
+                llm = LlmInference.createFromOptions(this, options)
+                runOnUiThread {
+                    chatLog.text = "✅ Nexona готова (${modelFile.name})! Можно общаться без интернета.\n"
+                    btnSend.isEnabled = true
+                }
+            } catch (e: Exception) {
+                runOnUiThread { chatLog.text = "❌ Ошибка запуска модели: ${e.message}" }
+            }
+        }
+    }
+}
